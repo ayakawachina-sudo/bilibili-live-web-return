@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili 直播首页 恢复旧版
 // @namespace    https://github.com/ayakawachina-sudo/bilibili-live-web-return
-// @version      1.0.0
+// @version      1.0.1
 // @description  自动把 B 站直播首页切回旧版（new_ui=0），失败时回退到 2021 版首页；旧版页提供深色主题与“恢复新版”入口
 // @author       ayakawachina-sudo
 // @match        https://live.bilibili.com/*
@@ -277,19 +277,44 @@
     handleFail(res);
   }
 
-  function waitFenice(cb) {
+  /**
+   * 读取页面灰度标记 new_ui。
+   * 优先 window.FENICE；如果脚本处在隔离环境里读不到页面的 window，
+   * 就退而解析 <script id="__FENICE__"> 的文本（DOM 是共享的，一定能读到）。
+   */
+  function readNewUi() {
+    try {
+      const f = window.FENICE;
+      if (f && typeof f.new_ui === 'number') return { ui: f.new_ui, from: 'window.FENICE' };
+    } catch (e) { /* 隔离环境 */ }
+    try {
+      const tag = document.getElementById('__FENICE__');
+      const text = tag && tag.textContent;
+      if (text) {
+        const m = /"new_ui"\s*:\s*(\d+)/.exec(text);
+        if (m) return { ui: Number(m[1]), from: '#__FENICE__' };
+      }
+    } catch (e) { /* 忽略 */ }
+    return null;
+  }
+
+  function waitUi(cb) {
+    let timer = null;
     let ticks = 0;
-    if (window.FENICE && typeof window.FENICE.new_ui === 'number') {
-      cb(window.FENICE.new_ui);
-      return;
-    }
-    const timer = setInterval(function () {
+    const probe = function () {
+      const got = readNewUi();
+      if (!got) return false;
+      if (timer) clearInterval(timer);
+      cb(got);
+      return true;
+    };
+    if (probe()) return;
+    timer = setInterval(function () {
       ticks += 1;
-      if (window.FENICE && typeof window.FENICE.new_ui === 'number') {
+      if (probe()) return;
+      if (ticks > 60) {   // 3 秒还没读到就放弃
         clearInterval(timer);
-        cb(window.FENICE.new_ui);
-      } else if (ticks > 60) {
-        clearInterval(timer);
+        timer = null;
         cb(null);
       }
     }, 50);
@@ -297,22 +322,38 @@
 
   /* ------------------------- 入口 ------------------------- */
 
+  log('脚本启动', location.href, '登录=' + isLoggedIn());
+
   if (IS_NEPGEAR) {
     handleOldPage();
     return;
   }
 
-  waitFenice(function (ui) {
-    if (ui === null) {
-      // 拿不到灰度标记：不做任何改动，避免在未知页面上误操作
-      log('未检测到 FENICE.new_ui，跳过');
+  waitUi(function (got) {
+    if (!got) {
+      log('未能读取 new_ui（window.FENICE 与 #__FENICE__ 都不存在），跳过');
+      ready(function () {
+        toast('旧版脚本：未识别到页面版本标记，已跳过切换。请把控制台 [直播旧版首页] 日志发给作者');
+      });
       return;
     }
-    log('当前 new_ui = ' + ui);
-    if (ui <= 1) {
+    log('当前 new_ui = ' + got.ui + '（来源 ' + got.from + '）');
+
+    if (got.ui <= 1) {
       handleOldPage();
       return;
     }
+
+    // 上次接口明明返回成功，现在却还是新版 —— 说明接口没生效，别再空转
+    const st = loadState();
+    if (st.lastSuccess && Date.now() - st.lastSuccess < 24 * 60 * 60 * 1000) {
+      log('上次切换成功但当前仍是新版，接口可能未生效');
+      ready(function () {
+        toast('上次切换接口返回成功，但页面仍是新版（可能被强制灰度），暂不重复尝试');
+      });
+      return;
+    }
+
     trySwitch();
   });
 })();
